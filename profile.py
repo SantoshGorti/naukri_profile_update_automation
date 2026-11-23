@@ -13,6 +13,7 @@ from selenium.common.exceptions import (
     NoSuchElementException,
     StaleElementReferenceException,
 )
+from bs4 import BeautifulSoup
 
 from config import (
     NAUKRI_PROFILE_URL,
@@ -22,6 +23,7 @@ from config import (
     RETRY_DELAY_SECONDS,
 )
 from logger import get_logger, take_screenshot
+from element_finder import AdaptiveElementFinder
 
 logger = get_logger(__name__)
 
@@ -37,6 +39,7 @@ class NaukriProfileManager:
             driver: Selenium WebDriver instance
         """
         self.driver = driver
+        self.element_finder = AdaptiveElementFinder(driver)
 
     def navigate_to_profile(self):
         """
@@ -192,14 +195,42 @@ class NaukriProfileManager:
                 self.driver.execute_script("arguments[0].click();", edit_button)
             
             logger.info("✓ Edit button clicked")
-            time.sleep(1.5)
+            time.sleep(2)
 
-            # Step 2: Find and update the textarea
+            # Step 2: Wait for the modal/form to appear
+            logger.info("Waiting for form modal to appear...")
+            try:
+                # Wait for the modal container to appear
+                WebDriverWait(self.driver, 10).until(
+                    EC.presence_of_element_located(("xpath", "//div[contains(@class, 'sectionEditModalBody') or contains(@class, 'modal')]"))
+                )
+                logger.info("✓ Form modal appeared")
+            except TimeoutException:
+                logger.warning("Modal not found, continuing to search for textarea...")
+            
+            time.sleep(1)
+
+            # Step 3: Find and update the textarea using adaptive finder
             logger.info("Locating resume headline textarea...")
-            headline_textarea = WebDriverWait(self.driver, 15).until(
-                EC.presence_of_element_located(LOCATORS["resume_headline_textarea"])
+            headline_textarea = self.element_finder.find_textarea(
+                preferred_id='FIELD_GPT_TEXTAREA_EDIT',
+                preferred_class='textAreaField__control'
             )
-            logger.info("✓ Textarea found")
+            
+            if not headline_textarea:
+                # Fallback to standard approach
+                logger.warning("Adaptive finder didn't find textarea, trying standard locators...")
+                try:
+                    headline_textarea = WebDriverWait(self.driver, 20).until(
+                        EC.presence_of_element_located(LOCATORS["resume_headline_textarea"])
+                    )
+                    logger.info("✓ Textarea found using standard locator")
+                except TimeoutException:
+                    logger.error("Could not find textarea using any method")
+                    # Save discoveries for manual review
+                    self.element_finder.analyze_page_structure('/Users/santoshgorti/Automation/NKR/logs/page_structure_failed.json')
+                    self.element_finder.save_discoveries()
+                    raise
 
             # Scroll textarea into view
             self.driver.execute_script(
@@ -259,19 +290,28 @@ class NaukriProfileManager:
         try:
             logger.info("Looking for Save button...")
 
-            # Find and click the Save button with improved wait
-            try:
-                save_button = WebDriverWait(self.driver, 15).until(
-                    EC.element_to_be_clickable(LOCATORS["save_button"])
-                )
-            except TimeoutException:
-                logger.error("Save button not found or not clickable within timeout")
-                # Try to find it anyway for debugging
-                buttons = self.driver.find_elements(By.XPATH, "//button[@type='submit']")
-                logger.info(f"Found {len(buttons)} submit buttons on page")
-                if not buttons:
-                    raise Exception("No save button found")
-                save_button = buttons[0]
+            # Find and click the Save button using adaptive finder
+            logger.info("Looking for Save button...")
+            save_button = self.element_finder.find_save_button()
+            
+            if not save_button:
+                # Fallback to standard approach
+                logger.warning("Adaptive finder didn't find save button, trying standard locators...")
+                try:
+                    save_button = WebDriverWait(self.driver, 15).until(
+                        EC.element_to_be_clickable(LOCATORS["save_button"])
+                    )
+                except TimeoutException:
+                    logger.error("Save button not found or not clickable within timeout")
+                    # Try to find it anyway for debugging
+                    buttons = self.driver.find_elements(By.XPATH, "//button[@type='submit']")
+                    logger.info(f"Found {len(buttons)} submit buttons on page")
+                    if not buttons:
+                        # Save discoveries before raising
+                        self.element_finder.analyze_page_structure('/Users/santoshgorti/Automation/NKR/logs/page_structure_failed.json')
+                        self.element_finder.save_discoveries()
+                        raise Exception("No save button found")
+                    save_button = buttons[0]
                 
             logger.info("✓ Save button found")
 
@@ -325,39 +365,59 @@ class NaukriProfileManager:
         try:
             logger.info("Verifying headline update...")
 
-            # Small delay to allow page to update
+            # Close the modal by waiting for it to disappear
+            logger.info("Waiting for edit modal to close...")
+            time.sleep(3)
+            
+            # Reload the page to get fresh content
+            logger.info("Reloading profile page to verify save...")
+            self.driver.get(NAUKRI_PROFILE_URL)
+            time.sleep(3)
+            
+            # Wait for page to load
+            WebDriverWait(self.driver, EXPLICIT_WAIT).until(
+                lambda driver: driver.execute_script("return document.readyState") == "complete"
+            )
             time.sleep(2)
-
-            # Look for the headline text in the display (prefill) area
-            # The saved headline appears in: <div class="prefill typ-14Medium">
-            try:
-                prefill_element = WebDriverWait(self.driver, 10).until(
-                    EC.presence_of_element_located(
-                        ("xpath", "//div[@class='prefill typ-14Medium']/div")
-                    )
-                )
-                current_value = prefill_element.text
-                logger.info(f"  Current headline displayed: {current_value[:100]}...")
-
-                # Check if the headline matches
-                if current_value == expected_headline:
+            
+            # Now check the displayed headline on the reloaded page
+            soup = BeautifulSoup(self.driver.page_source, 'html.parser')
+            
+            # Look for the headline in display elements
+            logger.info("Searching for updated headline in page...")
+            
+            # Strategy 1: Look in prefill area
+            prefill = soup.find("div", {"class": "prefill"})
+            if prefill:
+                displayed_headline = prefill.get_text(strip=True)
+                logger.info(f"  Found headline in prefill: {displayed_headline[:100]}...")
+                
+                if expected_headline in displayed_headline or displayed_headline in expected_headline:
                     logger.info("✓ Headline verified successfully")
                     return True
                 else:
-                    logger.warning(f"Headline mismatch after save")
-                    logger.warning(f"  Expected: {expected_headline[:100]}...")
-                    logger.warning(f"  Got: {current_value[:100]}...")
-                    # Don't fail completely - the save might have worked but display is delayed
+                    logger.error(f"✗ Headline NOT updated!")
+                    logger.error(f"  Expected: {expected_headline[:100]}")
+                    logger.error(f"  Found: {displayed_headline[:100]}")
+                    return False
+            
+            # Strategy 2: Look for any div with the headline text
+            all_divs = soup.find_all("div")
+            for div in all_divs:
+                text = div.get_text(strip=True)
+                if expected_headline[:50] in text:
+                    logger.info(f"✓ Headline found in page: {text[:100]}...")
                     return True
-            except TimeoutException:
-                logger.warning("Could not find headline display element for verification")
-                # Assume success if we couldn't find the display - the save might have worked
-                return True
+            
+            logger.error("✗ Could not find updated headline on page after reload")
+            logger.error(f"  Expected to find: {expected_headline[:100]}...")
+            return False
 
         except Exception as e:
             logger.error(f"Error verifying headline: {str(e)}")
-            # Don't fail on verification errors - the save may have worked
-            return True
+            import traceback
+            logger.error(traceback.format_exc())
+            return False
 
     def update_and_verify_headline(self, new_headline):
         """

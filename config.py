@@ -40,7 +40,7 @@ NAUKRI_LOGGED_IN_HOMEPAGE = "https://www.naukri.com/mnjuser/homepage"
 NAUKRI_PROFILE_URL = "https://www.naukri.com/mnjuser/profile"
 
 # ============== Browser Configuration ==============
-HEADLESS_MODE = os.getenv("HEADLESS_MODE", "False").lower() == "true"
+HEADLESS_MODE = os.getenv("HEADLESS_MODE", "True").lower() == "true"
 BROWSER_TIMEOUT = int(os.getenv("BROWSER_TIMEOUT", "15"))
 IMPLICIT_WAIT = 10
 EXPLICIT_WAIT = 30
@@ -70,13 +70,13 @@ LOCATORS = {
     "login_button": ("xpath", "//button[contains(text(), 'Login') or contains(@class, 'loginButton') or @type='submit']"),
     
     # Profile page - Resume headline elements
-    "edit_headline_button": ("xpath", "//span[@class='edit icon' and @role='button']"),
-    "resume_headline_textarea": ("id", "resumeHeadlineTxt"),
-    "resume_headline_field": ("xpath", "//textarea[@id='resumeHeadlineTxt' or @name='resumeHeadline']"),
+    "edit_headline_button": ("xpath", "//span[@aria-label='Edit Resume headline']"),
+    "resume_headline_textarea": ("id", "FIELD_GPT_TEXTAREA_EDIT"),
+    "resume_headline_field": ("id", "FIELD_GPT_TEXTAREA_EDIT"),
     
     # Save operation
-    "save_button": ("xpath", "//button[@class='btn-dark-ot' and @type='submit' and contains(text(), 'Save')]"),
-    "cancel_button": ("xpath", "//a[@class='cancel-btn']"),
+    "save_button": ("xpath", "//button[@class='btn-dark-ot' or @aria-label='Save' and contains(@class, 'btn')]"),
+    "cancel_button": ("xpath", "//button[@class='cancel-btn'] | //a[@class='cancel-btn']"),
     
     # Verification
     "success_message": ("xpath", "//div[contains(@class, 'successMessage')]"),

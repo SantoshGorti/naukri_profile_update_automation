@@ -1,32 +1,31 @@
+
 {
   "reference_headline": "Software Engineer with expertise in AWS, GCP, Terraform, CI/CD, Docker, Kubernetes, Jenkins, ArgoCD and Linux administration, focused on automating cloud infrastructure and enhancing deployment reliability through innovative monitoring solutions.",
-  
   "variations": [
     {
       "id": 1,
-      "headline": "AWS & GCP Cloud Infrastructure Engineer | Terraform | Kubernetes | Docker | CI/CD Automation with Jenkins & ArgoCD"
+      "headline": "DevOps Engineer with hands-on expertise in AWS, GCP, Terraform, Docker, Kubernetes, Jenkins, ArgoCD and CI/CD, specializing in cloud infrastructure automation, deployment optimization and operational reliability."
     },
     {
       "id": 2,
-      "headline": "DevOps Engineer specializing in Cloud Automation | AWS | GCP | Terraform | Kubernetes | Docker | Linux | CI/CD Pipeline Expert"
+      "headline": "Cloud and DevOps Engineer experienced in managing AWS and GCP infrastructure, implementing Infrastructure as Code using Terraform, and streamlining CI/CD pipelines with Jenkins, Docker, Kubernetes and ArgoCD."
     },
     {
       "id": 3,
-      "headline": "Cloud Infrastructure Automation Specialist | AWS, GCP, Kubernetes, Docker, Terraform | Linux Administration & Deployment Reliability"
+      "headline": "DevOps Professional specializing in cloud automation, Kubernetes orchestration, containerization and CI/CD implementation, with practical experience in AWS, GCP, Terraform, Jenkins, Docker and Linux administration."
     },
     {
       "id": 4,
-      "headline": "Infrastructure as Code & Container Orchestration Expert | AWS, GCP, Terraform, Kubernetes, Docker, Jenkins, ArgoCD, Linux"
+      "headline": "Cloud Infrastructure and DevOps Engineer focused on building scalable cloud environments, automating infrastructure with Terraform, and implementing monitoring and observability solutions using Grafana and VictoriaMetrics."
     },
     {
       "id": 5,
-      "headline": "Senior DevOps Professional | Cloud Platforms (AWS/GCP), Kubernetes, Docker, Terraform, CI/CD, Jenkins, ArgoCD, Monitoring & Linux Administration"
+      "headline": "DevOps and Cloud Automation Engineer with expertise in AWS, GCP, Kubernetes, Docker, Terraform, Jenkins and ArgoCD, driving infrastructure automation, reliable deployments and streamlined application delivery."
     }
   ],
-  
   "metadata": {
     "total_variations": 5,
     "last_updated": "2026-11-13",
-    "description": "Professional Resume Headline variations for Naukri profile rotation. Each variation preserves core technical skills while emphasizing different aspects of expertise."
+    "description": "Professional sentence-style ATS-friendly Naukri headlines emphasizing DevOps, Cloud Engineering, Infrastructure Automation, CI/CD, Kubernetes and Observability expertise."
   }
 }

@@ -1,0 +1,59 @@
+{
+  "timestamp": "2026-11-19T22:49:28.223528",
+  "forms": [],
+  "textareas": [],
+  "buttons": [
+    {
+      "index": 0,
+      "id": null,
+      "class": [
+        "nI-gNb-sb__expand"
+      ],
+      "type": "button",
+      "aria_label": "Search jobs here",
+      "text": null
+    },
+    {
+      "index": 1,
+      "id": null,
+      "class": [
+        "nI-gNb-sb__icon-wrapper"
+      ],
+      "type": "button",
+      "aria_label": "Search",
+      "text": null
+    },
+    {
+      "index": 2,
+      "id": null,
+      "class": [
+        "nI-gNb-ncr__icon-wrapper"
+      ],
+      "type": "button",
+      "aria_label": "Notifications",
+      "text": null
+    },
+    {
+      "index": 3,
+      "id": null,
+      "class": [
+        "nI-gNb-drawer__icon"
+      ],
+      "type": "button",
+      "aria_label": "Open profile menu",
+      "text": "2"
+    },
+    {
+      "index": 4,
+      "id": null,
+      "class": [
+        "pro-button"
+      ],
+      "type": null,
+      "aria_label": null,
+      "text": "Become a Pro"
+    }
+  ],
+  "modals": [],
+  "suggested_updates": {}
+}

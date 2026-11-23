@@ -1,10 +1,11 @@
 {
-  "last_execution": "2026-11-13T11:18:03.583050",
+  "last_execution": "2026-11-23T11:14:06.363600",
   "last_status": "SUCCESS",
-  "last_headline": "Cloud Infrastructure Automation Specialist | AWS, GCP, Kubernetes, Docker, Terraform | Linux Adminis",
-  "execution_count": 2,
-  "success_count": 2,
-  "failure_count": 0,
+  "last_headline": "DevOps Professional specializing in cloud automation, Kubernetes orchestration, containerization and",
+  "execution_count": 74,
+  "success_count": 51,
+  "failure_count": 22,
   "next_scheduled": null,
-  "uptime_seconds": 0
+  "uptime_seconds": 0,
+  "last_error": "Login failed - check credentials and network"
 }

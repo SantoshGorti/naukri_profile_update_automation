@@ -71,7 +71,7 @@ class ExecutionLogger:
     @staticmethod
     def get_last_used_headline():
         """
-        Get the headline used in the last successful execution.
+        Get the headline used in the last execution (success or partial).
 
         Returns:
             str or None: The last used headline, or None if no previous execution.
@@ -83,9 +83,9 @@ class ExecutionLogger:
             with open(EXECUTION_LOG_FILE, "r") as f:
                 logs = json.load(f)
 
-            # Find last successful execution with a headline
+            # Find last execution (SUCCESS or PARTIAL_SUCCESS) with a headline
             for log in reversed(logs):
-                if log["status"] == "SUCCESS" and log.get("headline"):
+                if log["status"] in ("SUCCESS", "PARTIAL_SUCCESS") and log.get("headline"):
                     return log["headline"]
 
             return None
