@@ -1,184 +1,236 @@
+
 """
-Scheduler module for Naukri profile automation.
-Manages hourly scheduling with headline rotation and duplicate prevention.
+Headline rotation and hourly scheduling utilities.
+
+Responsibilities:
+- Load and rotate Naukri resume headlines.
+- Avoid selecting the headline used in the previous execution.
+- Calculate hourly execution slots at HH:00.
+- Calculate the next hourly boundary.
+
+The supervisor is responsible for starting, monitoring, and terminating
+worker processes. This module does not run workers itself.
 """
 
 import json
 import random
+from datetime import datetime, timedelta
 from pathlib import Path
+from typing import List, Optional
 
 from config import PROJECT_ROOT
-from logger import get_logger, ExecutionLogger
+from logger import get_logger
+from logger import ExecutionLogger
+
 
 logger = get_logger(__name__)
 
 
 class HeadlineRotator:
-    """Manages headline rotation with duplicate prevention."""
+    """Loads headlines and selects the next headline to use."""
 
-    def __init__(self, headlines_file="headlines.json"):
-        """
-        Initialize the headline rotator.
+    def __init__(self, headlines_file: Optional[Path] = None):
+        self.headlines_file = (
+            Path(headlines_file)
+            if headlines_file
+            else PROJECT_ROOT / "headlines.json"
+        )
 
-        Args:
-            headlines_file (str): Path to the headlines JSON file
-        """
-        self.headlines_file = PROJECT_ROOT / headlines_file
-        self.execution_logger = ExecutionLogger()
-        self.headlines = []
+        self.headlines: List[str] = []
         self._load_headlines()
 
-    def _load_headlines(self):
-        """Load headlines from JSON file."""
+    def _load_headlines(self) -> None:
+        """Load and validate headlines from the JSON file."""
         try:
-            with open(self.headlines_file, "r") as f:
-                data = json.load(f)
-                self.headlines = [h["headline"] for h in data.get("variations", [])]
-                logger.info(f"✓ Loaded {len(self.headlines)} headline variations")
-        except Exception as e:
-            logger.error(f"Error loading headlines: {str(e)}")
+            if not self.headlines_file.exists():
+                logger.error(
+                    "Headlines file not found: %s",
+                    self.headlines_file,
+                )
+                self.headlines = []
+                return
+
+            with self.headlines_file.open("r", encoding="utf-8") as file:
+                data = json.load(file)
+
+            # Support multiple JSON formats
+            if isinstance(data, dict):
+                # Try different keys: "headlines", "variations", etc.
+                data = data.get("variations") or data.get("headlines") or []
+                
+                # If data is now a list of dicts, extract headline strings
+                if data and isinstance(data[0], dict):
+                    data = [item.get("headline", "") for item in data]
+
+            if not isinstance(data, list):
+                raise ValueError(
+                    "headlines.json must contain a list of headlines "
+                    "or an object with a 'headlines' or 'variations' list."
+                )
+
+            cleaned_headlines = []
+
+            for headline in data:
+                if isinstance(headline, str):
+                    headline = headline.strip()
+
+                    if headline and headline not in cleaned_headlines:
+                        cleaned_headlines.append(headline)
+
+            self.headlines = cleaned_headlines
+
+            logger.info(
+                "Loaded %d unique headlines from %s",
+                len(self.headlines),
+                self.headlines_file,
+            )
+
+            if not self.headlines:
+                logger.warning("No valid headlines were found.")
+
+        except (OSError, json.JSONDecodeError, ValueError):
+            logger.exception(
+                "Failed to load headlines from %s",
+                self.headlines_file,
+            )
             self.headlines = []
 
-    def get_next_headline(self):
+    def get_next_headline(self) -> Optional[str]:
         """
-        Get the next headline to use, avoiding consecutive repeats.
+        Select a random headline while avoiding the last used headline.
 
         Returns:
-            str: The selected headline, or None if no headlines available
+            Selected headline, or None if no valid headlines exist.
         """
         if not self.headlines:
-            logger.error("No headlines available for rotation")
+            logger.error("Cannot select a headline: headline list is empty.")
             return None
 
-        # Get the last used headline
-        last_headline = self.execution_logger.get_last_used_headline()
+        if len(self.headlines) == 1:
+            logger.warning(
+                "Only one headline is configured. Reusing it."
+            )
+            return self.headlines[0]
 
-        if last_headline is None:
-            # First execution, pick any random headline
-            selected = random.choice(self.headlines)
-            logger.info(f"First execution - selected random headline")
-        else:
-            # Get headlines excluding the last used one
-            available_headlines = [h for h in self.headlines if h != last_headline]
+        try:
+            last_used = ExecutionLogger().get_last_used_headline()
+        except Exception:
+            logger.exception(
+                "Could not retrieve the previously used headline."
+            )
+            last_used = None
 
-            if not available_headlines:
-                # Only one headline available, must use it
-                logger.warning("Only one headline available, using it despite consecutive repeat")
-                selected = self.headlines[0]
-            else:
-                # Select from available headlines
-                selected = random.choice(available_headlines)
-                logger.info(f"Avoiding last used headline, selected different one")
+        available_headlines = [
+            headline
+            for headline in self.headlines
+            if headline != last_used
+        ]
 
-        logger.info(f"Selected headline #{self.headlines.index(selected) + 1}:")
-        logger.info(f"  {selected[:80]}...")
-        return selected
+        if not available_headlines:
+            available_headlines = self.headlines
 
-    def get_all_headlines(self):
-        """
-        Get all available headlines.
+        selected_headline = random.choice(available_headlines)
 
-        Returns:
-            list: List of all headline variations
-        """
+        logger.info("Selected next resume headline.")
+
+        return selected_headline
+
+    def get_all_headlines(self) -> List[str]:
+        """Return a copy of all currently loaded headlines."""
         return self.headlines.copy()
 
-    def reload_headlines(self):
-        """Reload headlines from file (useful if config is updated)."""
-        logger.info("Reloading headlines from file...")
+    def reload_headlines(self) -> None:
+        """Reload headlines from the configured JSON file."""
+        logger.info("Reloading headlines.")
         self._load_headlines()
 
 
 class ExecutionScheduler:
-    """Manages the execution schedule and timing."""
+    """
+    Hourly scheduling utilities.
+
+    The target execution boundary is every hour at HH:00.
+
+    This class deliberately does not execute jobs synchronously.
+    Worker lifecycle management belongs to the supervisor.
+    """
 
     def __init__(self):
-        """Initialize the scheduler."""
-        self.headliner_rotator = HeadlineRotator()
-        self.is_running = False
+        self.headline_rotator = HeadlineRotator()
 
-    def get_next_headline(self):
+    def get_next_headline(self) -> Optional[str]:
+        """Maintain compatibility with existing main.py calls."""
+        return self.headline_rotator.get_next_headline()
+
+    def get_current_slot(
+        self,
+        now: Optional[datetime] = None,
+    ) -> datetime:
         """
-        Get the next headline to use.
+        Return the beginning of the current hourly slot.
 
-        Returns:
-            str: The selected headline
+        Example:
+            2026-12-06 21:42:15 -> 2026-12-06 21:00:00
         """
-        return self.headliner_rotator.get_next_headline()
+        now = now or datetime.now()
 
-    def schedule_job(self, job_function, interval_hours=1):
+        return now.replace(
+            minute=0,
+            second=0,
+            microsecond=0,
+        )
+
+    def get_next_slot(
+        self,
+        after: Optional[datetime] = None,
+    ) -> datetime:
         """
-        Schedule a job to run at regular intervals.
+        Return the next HH:00 boundary.
 
-        Args:
-            job_function: The function to execute
-            interval_hours (int): Interval in hours (default: 1)
-
-        Returns:
-            int: Number of scheduled jobs
+        Example:
+            21:42 -> 22:00
+            21:00 -> 22:00
         """
-        try:
-            import schedule
+        reference_time = after or datetime.now()
+        current_slot = self.get_current_slot(reference_time)
 
-            logger.info(f"Scheduling job to run every {interval_hours} hour(s)...")
+        return current_slot + timedelta(hours=1)
 
-            # Schedule the job
-            schedule.every(interval_hours).hours.do(job_function)
-
-            # Show scheduled jobs
-            jobs = schedule.get_jobs()
-            logger.info(f"✓ Job scheduled. Total jobs: {len(jobs)}")
-
-            return len(jobs)
-
-        except ImportError:
-            logger.error("schedule library not installed. Install with: pip install schedule")
-            return 0
-
-    def run_scheduler(self, job_function, check_interval_seconds=60):
+    def get_slot_key(
+        self,
+        slot: Optional[datetime] = None,
+    ) -> str:
         """
-        Run the scheduler in blocking mode.
+        Return a unique identifier for an hourly execution slot.
 
-        Args:
-            job_function: The function to execute
-            check_interval_seconds (int): How often to check schedule (default: 60)
+        Example:
+            2026-12-06-21
         """
-        try:
-            import schedule
+        slot = slot or self.get_current_slot()
 
-            self.is_running = True
+        return slot.strftime("%Y-%m-%d-%H")
 
-            logger.info("=" * 70)
-            logger.info("SCHEDULER STARTED - Press Ctrl+C to stop")
-            logger.info("=" * 70)
+    def seconds_until_next_slot(
+        self,
+        now: Optional[datetime] = None,
+    ) -> float:
+        """Calculate seconds remaining until the next HH:00 boundary."""
+        reference_time = now or datetime.now()
+        next_slot = self.get_next_slot(reference_time)
 
-            # Schedule the first job
-            self.schedule_job(job_function, interval_hours=1)
+        return max(
+            0.0,
+            (next_slot - reference_time).total_seconds(),
+        )
 
-            # Run the scheduler
-            while self.is_running:
-                try:
-                    schedule.run_pending()
-                    import time
-                    time.sleep(check_interval_seconds)
-                except KeyboardInterrupt:
-                    logger.info("\nScheduler interrupt received")
-                    self.is_running = False
-                    break
-                except Exception as e:
-                    logger.error(f"Error in scheduler loop: {str(e)}")
-                    import time
-                    time.sleep(check_interval_seconds)
+    def run_scheduler_with_deadline(self, *args, **kwargs):
+        """
+        Prevent accidental use of the old synchronous scheduler.
 
-        except ImportError:
-            logger.error("schedule library not installed")
-        except Exception as e:
-            logger.error(f"Error running scheduler: {str(e)}")
-        finally:
-            logger.info("Scheduler stopped")
-            self.is_running = False
-
-    def stop_scheduler(self):
-        """Stop the scheduler."""
-        self.is_running = False
-        logger.info("Scheduler stop requested")
+        The previous implementation executed jobs inside its polling loop.
+        That design cannot safely replace a running worker at the next hour.
+        """
+        raise RuntimeError(
+            "The synchronous scheduler has been removed. "
+            "Use the hourly supervisor to manage worker processes."
+        )

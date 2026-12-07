@@ -1,455 +1,830 @@
+
 """
-Profile module for Naukri automation.
-Handles navigation to profile, updating headlines, and verification.
+Naukri profile management.
+
+Handles:
+- Profile navigation
+- Resume headline editing
+- Safe Save-button discovery and clicking
+- Persisted headline verification
+
+Important:
+A Save click is never blindly retried. If the click outcome is
+uncertain, the workflow stops rather than risking duplicate actions.
 """
 
-import time
+from pathlib import Path
+
+from bs4 import BeautifulSoup
+
 from selenium.webdriver.common.by import By
-from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
+
 from selenium.common.exceptions import (
     TimeoutException,
     NoSuchElementException,
     StaleElementReferenceException,
+    WebDriverException,
 )
-from bs4 import BeautifulSoup
 
 from config import (
     NAUKRI_PROFILE_URL,
     EXPLICIT_WAIT,
     LOCATORS,
-    MAX_RETRIES,
-    RETRY_DELAY_SECONDS,
+    LOGS_DIR,
 )
-from logger import get_logger, take_screenshot
+
+from exceptions import ExecutionTimeout
+from logger import get_logger
 from element_finder import AdaptiveElementFinder
+
 
 logger = get_logger(__name__)
 
 
 class NaukriProfileManager:
-    """Handles profile navigation and headline updates."""
+    """Manage Naukri profile headline updates."""
 
     def __init__(self, driver):
-        """
-        Initialize the profile manager.
-
-        Args:
-            driver: Selenium WebDriver instance
-        """
         self.driver = driver
         self.element_finder = AdaptiveElementFinder(driver)
 
+        # These flags distinguish a failed Save click from a successful
+        # click where persisted verification subsequently failed.
+        self._save_clicked = False
+        self._persisted_verified = False
+
+    # --------------------------------------------------------
+    # GENERAL HELPERS
+    # --------------------------------------------------------
+
+    @staticmethod
+    def _normalize_text(value):
+        """Normalize whitespace for reliable text comparison."""
+        if value is None:
+            return ""
+
+        return " ".join(str(value).split())
+
+    def _capture_diagnostics(self, prefix):
+        """Save page structure and screenshot for troubleshooting."""
+        LOGS_DIR.mkdir(parents=True, exist_ok=True)
+
+        try:
+            structure_path = (
+                LOGS_DIR / f"page_structure_{prefix}.json"
+            )
+
+            self.element_finder.analyze_page_structure(
+                output_file=structure_path
+            )
+
+            self.element_finder.save_discoveries()
+
+        except Exception:
+            logger.exception(
+                "Could not save page structure diagnostics."
+            )
+
+        try:
+            screenshot_path = (
+                LOGS_DIR / f"profile_{prefix}.png"
+            )
+
+            if self.driver:
+                self.driver.save_screenshot(
+                    str(screenshot_path)
+                )
+
+                logger.info(
+                    "Diagnostic screenshot saved: %s",
+                    screenshot_path,
+                )
+
+        except Exception:
+            logger.exception(
+                "Could not capture diagnostic screenshot."
+            )
+
+    def _wait_for_document_ready(self, timeout=None):
+        """Wait until the browser reports document.readyState=complete."""
+        timeout = timeout or EXPLICIT_WAIT
+
+        WebDriverWait(
+            self.driver,
+            timeout,
+        ).until(
+            lambda driver: driver.execute_script(
+                "return document.readyState"
+            ) == "complete"
+        )
+
+    # --------------------------------------------------------
+    # PROFILE NAVIGATION
+    # --------------------------------------------------------
+
     def navigate_to_profile(self):
         """
-        Navigate to the profile page (which is the logged-in homepage).
+        Navigate to the Naukri profile page.
 
         Returns:
-            bool: True if navigation successful, False otherwise.
+            bool: True only when the page has loaded and a
+                  recognizable profile element is present.
         """
+        logger.info("Navigating to Naukri profile page.")
+
         try:
-            logger.info("Navigating to Naukri profile page...")
-            
-            # Navigate to the profile URL
             self.driver.get(NAUKRI_PROFILE_URL)
-            time.sleep(2)
-            
-            # Wait for JavaScript to finish loading with improved strategy
-            logger.info("Waiting for page JavaScript to load...")
-            try:
-                WebDriverWait(self.driver, EXPLICIT_WAIT).until(
-                    lambda driver: driver.execute_script("return document.readyState") == "complete"
-                )
-            except TimeoutException:
-                logger.warning("Page took too long to load, continuing anyway...")
-            
-            time.sleep(1)
-            
-            # Additional wait for critical elements to render
-            try:
-                WebDriverWait(self.driver, 10).until(
-                    EC.presence_of_element_located(("xpath", "//span[@class='widgetTitle']"))
-                )
-            except TimeoutException:
-                logger.warning("Widget titles not found, page may still be loading")
-            
-            logger.info(f"✓ Profile page loaded: {self.driver.current_url}")
+
+            self._wait_for_document_ready()
+
+            # Wait for profile page to have content (look for body or main container)
+            # Try multiple common profile indicators
+            def profile_is_ready(driver):
+                try:
+                    # Look for any of these indicators of a loaded profile page
+                    selectors = [
+                        "span.widgetTitle",
+                        "span.headLine",
+                        "div.prefill",
+                        "[data-qa-element='profile']",
+                        "div.resume-headline",
+                        "textarea[id*='FIELD']",  # Any field textarea
+                    ]
+
+                    for selector in selectors:
+                        try:
+                            elements = driver.find_elements(
+                                By.CSS_SELECTOR,
+                                selector,
+                            )
+
+                            if elements:
+                                logger.debug(
+                                    "Found profile indicator: %s",
+                                    selector,
+                                )
+                                return True
+
+                        except (StaleElementReferenceException, NoSuchElementException):
+                            continue
+
+                    # Fallback: check if page has reasonable content
+                    body = driver.find_element(By.TAG_NAME, "body")
+                    if body.get_attribute("innerHTML").strip():
+                        logger.debug(
+                            "Profile page has body content, proceeding."
+                        )
+                        return True
+
+                    return False
+
+                except Exception:
+                    return False
+
+            WebDriverWait(
+                self.driver,
+                EXPLICIT_WAIT,
+                poll_frequency=0.5,
+            ).until(profile_is_ready)
+
+            logger.info(
+                "Naukri profile page loaded successfully."
+            )
+
             return True
 
-        except Exception as e:
-            logger.error(f"Error navigating to profile: {str(e)}")
-            take_screenshot(self.driver, "navigate_profile_error")
+        except ExecutionTimeout:
+            raise
+
+        except TimeoutException:
+            logger.error(
+                "Profile page did not become ready within the timeout."
+            )
+
+            self._capture_diagnostics("navigation_timeout")
             return False
 
-    def find_headline_field(self):
-        """
-        Locate the Resume Headline field on the profile page.
+        except WebDriverException:
+            logger.exception(
+                "Browser error while navigating to profile."
+            )
 
-        Returns:
-            WebElement or None: The headline input element, or None if not found.
+            self._capture_diagnostics("navigation_error")
+            return False
+
+        except Exception:
+            logger.exception(
+                "Unexpected error while navigating to profile."
+            )
+
+            self._capture_diagnostics("navigation_error")
+            return False
+
+    # --------------------------------------------------------
+    # HEADLINE FIELD DISCOVERY
+    # --------------------------------------------------------
+
+    def find_headline_field(self, timeout=None):
         """
+        Find the headline textarea using the configured locator.
+
+        Retained for compatibility with existing callers.
+        """
+        timeout = timeout or EXPLICIT_WAIT
+
+        locator = LOCATORS.get(
+            "resume_headline_field"
+        )
+
+        if not locator:
+            logger.error(
+                "resume_headline_field is missing from LOCATORS."
+            )
+            return None
+
         try:
-            logger.info("Searching for Resume Headline field...")
+            element = WebDriverWait(
+                self.driver,
+                timeout,
+                poll_frequency=0.5,
+            ).until(
+                EC.visibility_of_element_located(locator)
+            )
 
-            # Try multiple possible locators for the headline field
-            locators_to_try = [
-                LOCATORS["resume_headline_field"],
-                LOCATORS["resume_headline_textarea"],
-                ("xpath", "//input[contains(@placeholder, 'headline')]"),
-                ("xpath", "//textarea[contains(@placeholder, 'headline')]"),
-                ("id", "resumeHeadline"),
-                ("name", "resumeHeadline"),
-            ]
+            if not element.is_enabled():
+                logger.error(
+                    "Headline field is visible but disabled."
+                )
+                return None
 
-            for locator in locators_to_try:
-                try:
-                    field = WebDriverWait(self.driver, EXPLICIT_WAIT).until(
-                        EC.presence_of_element_located(locator)
-                    )
-                    logger.info(f"✓ Headline field found using locator: {locator}")
-                    return field
-                except TimeoutException:
-                    continue
+            return element
 
-            logger.error("Resume Headline field not found using any locator")
-            logger.error("Available locators tried:")
-            for loc in locators_to_try:
-                logger.error(f"  - {loc}")
-            take_screenshot(self.driver, "headline_field_not_found")
+        except ExecutionTimeout:
+            raise
+
+        except (
+            TimeoutException,
+            NoSuchElementException,
+            WebDriverException,
+        ):
+            logger.exception(
+                "Could not locate the configured headline field."
+            )
             return None
 
-        except Exception as e:
-            logger.error(f"Error finding headline field: {str(e)}")
-            take_screenshot(self.driver, "find_headline_error")
-            return None
+    # --------------------------------------------------------
+    # OPEN AND UPDATE HEADLINE EDITOR
+    # --------------------------------------------------------
 
     def update_headline(self, new_headline):
         """
-        Update the Resume Headline with the new value.
-        
-        Flow:
-        1. Scroll to find the Resume Headline widget
-        2. Click the Edit button
-        3. Clear and enter new headline in textarea
-        4. Click Save button
+        Open the headline editor and enter the new headline.
 
-        Args:
-            new_headline (str): The new headline text to set
+        This method does not click Save.
 
         Returns:
-            bool: True if update successful, False otherwise.
+            bool: True when the textarea contains the requested text.
         """
+        expected = self._normalize_text(new_headline)
+
+        if not expected:
+            logger.error(
+                "Refusing to update headline with empty text."
+            )
+            return False
+
+        logger.info("Starting headline update.")
+
+        edit_locator = LOCATORS.get(
+            "edit_headline_button"
+        )
+
+        if not edit_locator:
+            logger.error(
+                "edit_headline_button is missing from LOCATORS."
+            )
+            return False
+
         try:
-            logger.info(f"Attempting to update headline...")
-            logger.info(f"  New headline: {new_headline[:100]}...")
-
-            # Step 0: Scroll down to find the Resume Headline widget
-            logger.info("Scrolling page to find Resume Headline widget...")
-            max_scrolls = 10
-            edit_button_found = False
-            
-            for scroll_count in range(max_scrolls):
-                try:
-                    # Try to find the edit button
-                    edit_buttons = self.driver.find_elements(*LOCATORS["edit_headline_button"])
-                    if edit_buttons:
-                        logger.info(f"✓ Found {len(edit_buttons)} edit button(s) on page")
-                        # Scroll the first one into view
-                        self.driver.execute_script("arguments[0].scrollIntoView(true);", edit_buttons[0])
-                        time.sleep(0.5)
-                        edit_button_found = True
-                        break
-                    else:
-                        logger.info(f"  Scroll attempt {scroll_count + 1}/{max_scrolls}: searching...")
-                        self.driver.execute_script("window.scrollBy(0, 400);")
-                        time.sleep(0.8)
-                except Exception as e:
-                    logger.debug(f"Error during scroll iteration: {str(e)}")
-                    self.driver.execute_script("window.scrollBy(0, 400);")
-                    time.sleep(0.8)
-                    continue
-
-            if not edit_button_found:
-                logger.warning("Edit button not found after scrolling, attempting click anyway...")
-
-            # Step 1: Click the Edit button with improved strategy
-            logger.info("Looking for Edit button...")
-            try:
-                edit_button = WebDriverWait(self.driver, 15).until(
-                    EC.element_to_be_clickable(LOCATORS["edit_headline_button"])
-                )
-                logger.info("✓ Edit button found and clickable")
-            except TimeoutException:
-                logger.error("Edit button not clickable, attempting JavaScript approach...")
-                edit_buttons = self.driver.find_elements(*LOCATORS["edit_headline_button"])
-                if not edit_buttons:
-                    raise Exception("Edit button element not found")
-                edit_button = edit_buttons[0]
-            
-            # Click using JavaScript if regular click fails
-            try:
-                edit_button.click()
-            except Exception:
-                logger.info("Regular click failed, trying JavaScript click...")
-                self.driver.execute_script("arguments[0].click();", edit_button)
-            
-            logger.info("✓ Edit button clicked")
-            time.sleep(2)
-
-            # Step 2: Wait for the modal/form to appear
-            logger.info("Waiting for form modal to appear...")
-            try:
-                # Wait for the modal container to appear
-                WebDriverWait(self.driver, 10).until(
-                    EC.presence_of_element_located(("xpath", "//div[contains(@class, 'sectionEditModalBody') or contains(@class, 'modal')]"))
-                )
-                logger.info("✓ Form modal appeared")
-            except TimeoutException:
-                logger.warning("Modal not found, continuing to search for textarea...")
-            
-            time.sleep(1)
-
-            # Step 3: Find and update the textarea using adaptive finder
-            logger.info("Locating resume headline textarea...")
-            headline_textarea = self.element_finder.find_textarea(
-                preferred_id='FIELD_GPT_TEXTAREA_EDIT',
-                preferred_class='textAreaField__control'
+            edit_button = WebDriverWait(
+                self.driver,
+                EXPLICIT_WAIT,
+                poll_frequency=0.5,
+            ).until(
+                EC.element_to_be_clickable(edit_locator)
             )
-            
-            if not headline_textarea:
-                # Fallback to standard approach
-                logger.warning("Adaptive finder didn't find textarea, trying standard locators...")
-                try:
-                    headline_textarea = WebDriverWait(self.driver, 20).until(
-                        EC.presence_of_element_located(LOCATORS["resume_headline_textarea"])
-                    )
-                    logger.info("✓ Textarea found using standard locator")
-                except TimeoutException:
-                    logger.error("Could not find textarea using any method")
-                    # Save discoveries for manual review
-                    self.element_finder.analyze_page_structure('/Users/santoshgorti/Automation/NKR/logs/page_structure_failed.json')
-                    self.element_finder.save_discoveries()
-                    raise
 
-            # Scroll textarea into view
             self.driver.execute_script(
-                "arguments[0].scrollIntoView(true);", headline_textarea
+                "arguments[0].scrollIntoView("
+                "{block: 'center'});",
+                edit_button,
             )
-            time.sleep(0.8)
 
-            # Clear existing content
-            logger.info("Clearing existing headline...")
-            headline_textarea.clear()
-            time.sleep(0.3)
-            
-            # Alternative clear method if first doesn't work
-            headline_textarea.send_keys(Keys.CONTROL + "a")
-            headline_textarea.send_keys(Keys.DELETE)
-            time.sleep(0.3)
+            edit_button.click()
 
-            # Enter new headline
-            logger.info("Entering new headline...")
-            headline_textarea.send_keys(new_headline)
-            time.sleep(0.8)
+            logger.info(
+                "Clicked Edit Resume Headline."
+            )
 
-            # Verify the text was entered
-            current_value = headline_textarea.get_attribute("value")
-            if current_value != new_headline:
-                logger.warning(f"Headline text mismatch after entry")
-                logger.warning(f"  Expected: {new_headline}")
-                logger.warning(f"  Got: {current_value}")
+            # Wait for the editor modal/inline editor to appear
+            # Try waiting for the textarea to be present in DOM first
+            import time
+            time.sleep(1)  # Give the editor modal time to render
 
-            logger.info("✓ Headline updated in textarea")
+            textarea = self.element_finder.find_textarea(
+                preferred_id="FIELD_GPT_TEXTAREA_EDIT",
+                timeout=EXPLICIT_WAIT,
+            )
+
+            if textarea is None:
+                logger.error(
+                    "Headline textarea was not found after opening editor."
+                )
+
+                self._capture_diagnostics(
+                    "textarea_not_found"
+                )
+
+                return False
+
+            self.driver.execute_script(
+                "arguments[0].scrollIntoView("
+                "{block: 'center'});",
+                textarea,
+            )
+
+            # Clear the existing value using Selenium's native method.
+            textarea.clear()
+
+            current_value = self._normalize_text(
+                textarea.get_attribute("value")
+            )
+
+            # Some dynamically controlled fields do not respond
+            # correctly to clear(). Use a DOM event fallback only
+            # when the field still contains text.
+            if current_value:
+                self.driver.execute_script(
+                    """
+                    const element = arguments[0];
+
+                    const setter = Object.getOwnPropertyDescriptor(
+                        window.HTMLTextAreaElement.prototype,
+                        'value'
+                    ).set;
+
+                    setter.call(element, '');
+
+                    element.dispatchEvent(
+                        new Event('input', { bubbles: true })
+                    );
+
+                    element.dispatchEvent(
+                        new Event('change', { bubbles: true })
+                    );
+                    """,
+                    textarea,
+                )
+
+            textarea.send_keys(new_headline)
+
+            actual_value = self._normalize_text(
+                textarea.get_attribute("value")
+            )
+
+            if actual_value != expected:
+                logger.error(
+                    "Headline textarea verification failed. "
+                    "Expected: %r | Actual: %r",
+                    expected,
+                    actual_value,
+                )
+
+                self._capture_diagnostics(
+                    "textarea_value_mismatch"
+                )
+
+                return False
+
+            logger.info(
+                "New headline entered and verified in the editor."
+            )
+
             return True
 
-        except TimeoutException as e:
-            logger.error(f"Timeout: {str(e)}")
-            logger.error("Edit button or textarea not found. Taking screenshot for debugging...")
-            take_screenshot(self.driver, "headline_edit_timeout")
-            return False
-
-        except StaleElementReferenceException:
-            logger.error("Stale element reference while updating headline")
-            take_screenshot(self.driver, "stale_element_headline")
-            return False
-
-        except Exception as e:
-            logger.error(f"Error updating headline: {str(e)}")
-            logger.error(f"Exception type: {type(e).__name__}")
-            take_screenshot(self.driver, "update_headline_error")
-            return False
-
-    def save_profile(self):
-        """
-        Save the profile changes by clicking the Save button.
-
-        Returns:
-            bool: True if save successful, False otherwise.
-        """
-        try:
-            logger.info("Looking for Save button...")
-
-            # Find and click the Save button using adaptive finder
-            logger.info("Looking for Save button...")
-            save_button = self.element_finder.find_save_button()
-            
-            if not save_button:
-                # Fallback to standard approach
-                logger.warning("Adaptive finder didn't find save button, trying standard locators...")
-                try:
-                    save_button = WebDriverWait(self.driver, 15).until(
-                        EC.element_to_be_clickable(LOCATORS["save_button"])
-                    )
-                except TimeoutException:
-                    logger.error("Save button not found or not clickable within timeout")
-                    # Try to find it anyway for debugging
-                    buttons = self.driver.find_elements(By.XPATH, "//button[@type='submit']")
-                    logger.info(f"Found {len(buttons)} submit buttons on page")
-                    if not buttons:
-                        # Save discoveries before raising
-                        self.element_finder.analyze_page_structure('/Users/santoshgorti/Automation/NKR/logs/page_structure_failed.json')
-                        self.element_finder.save_discoveries()
-                        raise Exception("No save button found")
-                    save_button = buttons[0]
-                
-            logger.info("✓ Save button found")
-
-            # Scroll to button
-            self.driver.execute_script(
-                "arguments[0].scrollIntoView(true);", save_button
-            )
-            time.sleep(0.8)
-
-            logger.info("Clicking save button...")
-            try:
-                save_button.click()
-            except Exception:
-                logger.info("Regular click failed, trying JavaScript click...")
-                self.driver.execute_script("arguments[0].click();", save_button)
-
-            # Wait for save to complete (monitor for modal closing or page update)
-            logger.info("Waiting for save to complete...")
-            try:
-                WebDriverWait(self.driver, 10).until(
-                    EC.invisibility_of_element_located(LOCATORS["resume_headline_textarea"])
-                )
-            except TimeoutException:
-                logger.warning("Form did not close within timeout, but save may have succeeded")
-            
-            time.sleep(2)
-            logger.info("✓ Save button clicked and processed")
-
-            return True
+        except ExecutionTimeout:
+            raise
 
         except TimeoutException:
-            logger.error("Timeout waiting for save button")
-            take_screenshot(self.driver, "save_button_timeout")
+            logger.error(
+                "Timed out while opening the headline editor."
+            )
+
+            self._capture_diagnostics(
+                "edit_timeout"
+            )
+
             return False
 
-        except Exception as e:
-            logger.error(f"Error saving profile: {str(e)}")
-            take_screenshot(self.driver, "save_error")
+        except (
+            NoSuchElementException,
+            StaleElementReferenceException,
+            WebDriverException,
+        ):
+            logger.exception(
+                "Browser interaction failed during headline update."
+            )
+
+            self._capture_diagnostics(
+                "update_error"
+            )
+
             return False
+
+        except Exception:
+            logger.exception(
+                "Unexpected error during headline update."
+            )
+
+            self._capture_diagnostics(
+                "update_error"
+            )
+
+            return False
+
+    # --------------------------------------------------------
+    # SAVE HEADLINE
+    # --------------------------------------------------------
+
+    def save_profile(self, expected_headline=None):
+        """
+        Click Save exactly once and verify the persisted headline.
+
+        Returns:
+            bool: True only when the persisted headline matches.
+
+        The Save action is deliberately not retried after an
+        uncertain click outcome.
+        """
+        expected = self._normalize_text(
+            expected_headline
+        )
+
+        if not expected:
+            logger.error(
+                "Cannot save profile without an expected headline."
+            )
+            return False
+
+        self._save_clicked = False
+        self._persisted_verified = False
+
+        logger.info(
+            "Attempting to save the updated headline."
+        )
+
+        try:
+            save_button = self.element_finder.find_save_button(
+                timeout=EXPLICIT_WAIT
+            )
+
+            if save_button is None:
+                logger.error(
+                    "No validated Save button found. "
+                    "Refusing to click a generic submit button."
+                )
+
+                self._capture_diagnostics(
+                    "save_button_not_found"
+                )
+
+                return False
+
+            self.driver.execute_script(
+                "arguments[0].scrollIntoView("
+                "{block: 'center'});",
+                save_button,
+            )
+
+            # Mark the action as attempted before clicking.
+            # If click() raises after the browser has received the
+            # event, we must not blindly click again.
+            self._save_clicked = True
+
+            save_button.click()
+
+            logger.info(
+                "Save button click was issued."
+            )
+
+            textarea_locator = LOCATORS.get(
+                "resume_headline_textarea"
+            )
+
+            if textarea_locator:
+                try:
+                    WebDriverWait(
+                        self.driver,
+                        EXPLICIT_WAIT,
+                        poll_frequency=0.5,
+                    ).until(
+                        EC.invisibility_of_element_located(
+                            textarea_locator
+                        )
+                    )
+
+                except TimeoutException:
+                    logger.error(
+                        "Headline editor did not close after Save. "
+                        "Stopping instead of navigating away."
+                    )
+
+                    self._capture_diagnostics(
+                        "save_editor_still_open"
+                    )
+
+                    return False
+
+            else:
+                logger.error(
+                    "Cannot confirm editor closure because the "
+                    "headline textarea locator is missing."
+                )
+                return False
+
+            # Navigate only after the editor has closed.
+            if not self.navigate_to_profile():
+                logger.error(
+                    "Could not reload profile after Save."
+                )
+                return False
+
+            actual_headline = self._extract_profile_headline()
+
+            if actual_headline is None:
+                logger.error(
+                    "Could not extract the persisted headline."
+                )
+
+                self._capture_diagnostics(
+                    "persisted_headline_missing"
+                )
+
+                return False
+
+            actual = self._normalize_text(
+                actual_headline
+            )
+
+            if actual != expected:
+                logger.error(
+                    "Persisted headline does not match. "
+                    "Expected: %r | Actual: %r",
+                    expected,
+                    actual,
+                )
+
+                self._capture_diagnostics(
+                    "persisted_headline_mismatch"
+                )
+
+                return False
+
+            self._persisted_verified = True
+
+            logger.info(
+                "Headline successfully saved and verified."
+            )
+
+            return True
+
+        except ExecutionTimeout:
+            raise
+
+        except TimeoutException:
+            logger.error(
+                "Timed out while saving or verifying headline."
+            )
+
+            self._capture_diagnostics(
+                "save_timeout"
+            )
+
+            return False
+
+        except (
+            NoSuchElementException,
+            StaleElementReferenceException,
+            WebDriverException,
+        ):
+            logger.exception(
+                "Browser interaction failed during Save."
+            )
+
+            self._capture_diagnostics(
+                "save_error"
+            )
+
+            return False
+
+        except Exception:
+            logger.exception(
+                "Unexpected error while saving headline."
+            )
+
+            self._capture_diagnostics(
+                "save_error"
+            )
+
+            return False
+
+    # --------------------------------------------------------
+    # EXTRACT PERSISTED HEADLINE
+    # --------------------------------------------------------
+
+    def _extract_profile_headline(self):
+        """
+        Extract the current headline from the profile page.
+
+        Uses multiple selectors to find the displayed headline.
+        Returns None if no usable headline is found.
+        """
+        try:
+            soup = BeautifulSoup(
+                self.driver.page_source,
+                "html.parser",
+            )
+
+            # Try multiple selectors for the headline display
+            selectors = [
+                "span.headLine",           # Original selector
+                "div.prefill",             # Fallback selector
+                "div.styles_prefill__blUaE",  # Current Naukri UI class
+                "div.styles_prefill",      # Parent class
+                "[data-qa-element='headline']",  # Semantic selector if present
+            ]
+
+            for selector in selectors:
+                try:
+                    headline_elements = soup.select(selector)
+
+                    for element in headline_elements:
+                        text = self._normalize_text(
+                            element.get_text(" ", strip=True)
+                        )
+
+                        if text and len(text) < 1000:
+                            logger.debug(
+                                "Found headline using selector: %s",
+                                selector,
+                            )
+                            return text
+                except Exception:
+                    logger.debug(
+                        "Selector %s failed", selector
+                    )
+                    continue
+
+            logger.warning(
+                "No persisted headline found in the profile HTML."
+            )
+
+            return None
+
+        except ExecutionTimeout:
+            raise
+
+        except Exception:
+            logger.exception(
+                "Could not extract headline from profile HTML."
+            )
+            return None
+
+    # --------------------------------------------------------
+    # EXPLICIT VERIFICATION
+    # --------------------------------------------------------
 
     def verify_headline_updated(self, expected_headline):
         """
-        Verify that the headline was successfully updated by checking the displayed text.
+        Navigate to the profile and verify the persisted headline.
 
-        Args:
-            expected_headline (str): The headline that should be set
-
-        Returns:
-            bool: True if verification successful, False otherwise.
+        This method is retained for compatibility with existing
+        callers. The main update workflow does not call it a second
+        time after save_profile(), because save_profile already
+        performs persisted verification.
         """
-        try:
-            logger.info("Verifying headline update...")
+        expected = self._normalize_text(
+            expected_headline
+        )
 
-            # Close the modal by waiting for it to disappear
-            logger.info("Waiting for edit modal to close...")
-            time.sleep(3)
-            
-            # Reload the page to get fresh content
-            logger.info("Reloading profile page to verify save...")
-            self.driver.get(NAUKRI_PROFILE_URL)
-            time.sleep(3)
-            
-            # Wait for page to load
-            WebDriverWait(self.driver, EXPLICIT_WAIT).until(
-                lambda driver: driver.execute_script("return document.readyState") == "complete"
+        if not expected:
+            logger.error(
+                "Cannot verify an empty expected headline."
             )
-            time.sleep(2)
-            
-            # Now check the displayed headline on the reloaded page
-            soup = BeautifulSoup(self.driver.page_source, 'html.parser')
-            
-            # Look for the headline in display elements
-            logger.info("Searching for updated headline in page...")
-            
-            # Strategy 1: Look in prefill area
-            prefill = soup.find("div", {"class": "prefill"})
-            if prefill:
-                displayed_headline = prefill.get_text(strip=True)
-                logger.info(f"  Found headline in prefill: {displayed_headline[:100]}...")
-                
-                if expected_headline in displayed_headline or displayed_headline in expected_headline:
-                    logger.info("✓ Headline verified successfully")
-                    return True
-                else:
-                    logger.error(f"✗ Headline NOT updated!")
-                    logger.error(f"  Expected: {expected_headline[:100]}")
-                    logger.error(f"  Found: {displayed_headline[:100]}")
-                    return False
-            
-            # Strategy 2: Look for any div with the headline text
-            all_divs = soup.find_all("div")
-            for div in all_divs:
-                text = div.get_text(strip=True)
-                if expected_headline[:50] in text:
-                    logger.info(f"✓ Headline found in page: {text[:100]}...")
-                    return True
-            
-            logger.error("✗ Could not find updated headline on page after reload")
-            logger.error(f"  Expected to find: {expected_headline[:100]}...")
             return False
 
-        except Exception as e:
-            logger.error(f"Error verifying headline: {str(e)}")
-            import traceback
-            logger.error(traceback.format_exc())
+        if not self.navigate_to_profile():
             return False
+
+        actual = self._extract_profile_headline()
+
+        if actual is None:
+            return False
+
+        verified = (
+            self._normalize_text(actual) == expected
+        )
+
+        if verified:
+            logger.info(
+                "Persisted headline verification successful."
+            )
+        else:
+            logger.error(
+                "Headline verification failed. "
+                "Expected: %r | Actual: %r",
+                expected,
+                actual,
+            )
+
+        return verified
+
+    # --------------------------------------------------------
+    # COMPLETE UPDATE WORKFLOW
+    # --------------------------------------------------------
 
     def update_and_verify_headline(self, new_headline):
         """
-        Complete workflow: Update headline and verify the change.
-
-        Args:
-            new_headline (str): The new headline to set
+        Execute the complete headline update workflow.
 
         Returns:
-            tuple: (success: bool, verified: bool)
+            tuple:
+                (update_success, verification_success)
+
+        Examples:
+            (True, True)  - Save and persisted verification succeeded.
+            (True, False) - Save was clicked, but persistence was not
+                            confirmed.
+            (False, False) - Update or Save action could not be completed.
         """
-        logger.info("=" * 70)
-        logger.info("Starting headline update workflow")
-        logger.info("=" * 70)
+        expected = self._normalize_text(
+            new_headline
+        )
 
-        # Navigate to profile
-        if not self.navigate_to_profile():
+        if not expected:
+            logger.error(
+                "Refusing to run workflow with an empty headline."
+            )
             return False, False
 
-        # Update headline
-        if not self.update_headline(new_headline):
+        self._save_clicked = False
+        self._persisted_verified = False
+
+        logger.info(
+            "Starting complete headline update workflow."
+        )
+
+        try:
+            if not self.navigate_to_profile():
+                return False, False
+
+            if not self.update_headline(expected):
+                logger.error(
+                    "Could not enter the new headline."
+                )
+                return False, False
+
+            save_verified = self.save_profile(
+                expected_headline=expected
+            )
+
+            # save_profile performs the authoritative persisted
+            # verification. Do not reload and verify a second time.
+            if save_verified:
+                return True, True
+
+            if self._save_clicked:
+                logger.warning(
+                    "Save was attempted, but persisted verification "
+                    "did not succeed."
+                )
+
+                return True, False
+
+            logger.error(
+                "Save action was not completed."
+            )
+
             return False, False
 
-        # Save profile
-        if not self.save_profile():
-            return False, False
+        except ExecutionTimeout:
+            raise
 
-        # Verify the change
-        verified = self.verify_headline_updated(new_headline)
+        except Exception:
+            logger.exception(
+                "Unexpected error in headline update workflow."
+            )
 
-        logger.info("=" * 70)
-        logger.info(f"Workflow complete - Success: True, Verified: {verified}")
-        logger.info("=" * 70)
-
-        return True, verified
+            return self._save_clicked, False

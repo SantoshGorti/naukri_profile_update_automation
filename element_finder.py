@@ -1,297 +1,746 @@
-"""
-Adaptive Element Finder - Intelligently discovers page elements
-when standard locators fail.
 
-This module analyzes the actual page structure and suggests/uses
-alternative selectors when primary ones don't work.
 """
+Adaptive Element Finder for Naukri automation.
+
+Finds headline textareas and Save buttons using conservative,
+validated locator strategies.
+
+Diagnostic files are stored under the configured LOGS_DIR.
+"""
+
+import json
+import os
+import tempfile
+
+from datetime import datetime
+from pathlib import Path
+
+from bs4 import BeautifulSoup
 
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
-from selenium.webdriver.support import expected_conditions as EC
-from selenium.common.exceptions import TimeoutException, NoSuchElementException
-from bs4 import BeautifulSoup
-import json
-import time
-from datetime import datetime
+from selenium.common.exceptions import (
+    TimeoutException,
+    StaleElementReferenceException,
+    WebDriverException,
+    NoSuchElementException,
+)
+
+from config import LOGS_DIR, LOCATORS, EXPLICIT_WAIT
 from logger import get_logger
+
 
 logger = get_logger(__name__)
 
+
 class AdaptiveElementFinder:
-    """
-    Intelligently finds page elements with fallback strategies.
-    Logs discovered selectors for manual review and updates.
-    """
-    
+    """Find and inspect page elements without relying on guessed selectors."""
+
     def __init__(self, driver):
         self.driver = driver
+
         self.discoveries = {
-            'timestamp': datetime.now().isoformat(),
-            'elements_found': {},
-            'elements_failed': {},
-            'suggested_selectors': {}
+            "timestamp": datetime.now().astimezone().isoformat(),
+            "elements_found": {},
+            "elements_failed": {},
+            "suggested_selectors": {},
         }
-    
+
+    # --------------------------------------------------------
+    # GENERAL HELPERS
+    # --------------------------------------------------------
+
     def get_page_soup(self):
-        """Get BeautifulSoup representation of current page."""
-        page_source = self.driver.page_source
-        return BeautifulSoup(page_source, 'html.parser')
-    
-    def find_textarea(self, preferred_id=None, preferred_class=None, timeout=15):
-        """
-        Find textarea element with intelligent fallback strategies.
-        
-        Args:
-            preferred_id: Try to find textarea with this ID first
-            preferred_class: Try to find textarea with this class
-            timeout: Maximum wait time in seconds
-        
-        Returns:
-            WebElement or None
-        """
-        logger.info(f"[AdaptiveElementFinder] Finding textarea (ID: {preferred_id}, Class: {preferred_class})...")
-        
+        """Return BeautifulSoup representation of the current page."""
+        return BeautifulSoup(
+            self.driver.page_source,
+            "html.parser",
+        )
+
+    @staticmethod
+    def _is_usable(element):
+        """Check whether an element is visible and enabled."""
         try:
-            # Strategy 1: Try preferred ID
+            return (
+                element.is_displayed()
+                and element.is_enabled()
+            )
+
+        except (
+            StaleElementReferenceException,
+            WebDriverException,
+        ):
+            return False
+
+    def _record_found(self, element_name, method, value=None):
+        """Record a successful element discovery."""
+        self.discoveries["elements_found"][element_name] = {
+            "method": method,
+            "value": value,
+            "timestamp": datetime.now().astimezone().isoformat(),
+        }
+
+        self.discoveries["elements_failed"].pop(
+            element_name,
+            None,
+        )
+
+    def _record_failed(self, element_name, reason):
+        """Record a failed element discovery."""
+        self.discoveries["elements_failed"][element_name] = {
+            "reason": str(reason),
+            "timestamp": datetime.now().astimezone().isoformat(),
+        }
+
+    def _find_first_usable(self, locator):
+        """Return the first visible and enabled element for a locator."""
+        try:
+            elements = self.driver.find_elements(*locator)
+
+            for element in elements:
+                if self._is_usable(element):
+                    return element
+
+        except WebDriverException:
+            logger.debug(
+                "Locator failed: %s",
+                locator,
+                exc_info=True,
+            )
+
+        return None
+
+    # --------------------------------------------------------
+    # TEXTAREA DISCOVERY
+    # --------------------------------------------------------
+
+    def find_textarea(
+        self,
+        preferred_id=None,
+        preferred_class=None,
+        timeout=15,
+    ):
+        """
+        Find the Naukri Resume Headline textarea.
+
+        Search priority:
+        1. Preferred ID.
+        2. Configured headline textarea locator.
+        3. Preferred CSS class.
+        4. Dynamic textarea candidates with headline keyword.
+
+        Returns:
+            WebElement or None.
+        """
+        logger.info(
+            "[AdaptiveElementFinder] Searching for headline textarea."
+        )
+
+        try:
+            timeout = max(0, float(timeout))
+        except (TypeError, ValueError):
+            timeout = float(EXPLICIT_WAIT)
+
+        def locate(driver):
+            # First, try direct ID lookup (most reliable)
             if preferred_id:
                 try:
-                    element = WebDriverWait(self.driver, 5).until(
-                        EC.presence_of_element_located((By.ID, preferred_id))
+                    element = driver.find_element(
+                        By.ID, preferred_id
                     )
-                    logger.info(f"✓ Found textarea by ID: {preferred_id}")
-                    self.discoveries['elements_found']['textarea'] = {'method': 'id', 'value': preferred_id}
-                    return element
-                except TimeoutException:
-                    logger.debug(f"ID '{preferred_id}' not found")
-            
-            # Strategy 2: Try preferred class
+                    if element and element.tag_name.lower() == "textarea":
+                        self._record_found(
+                            "textarea",
+                            "preferred_id",
+                            preferred_id,
+                        )
+                        logger.info(
+                            "Found textarea with ID: %s", preferred_id
+                        )
+                        return element
+                except (
+                    NoSuchElementException,
+                    StaleElementReferenceException,
+                ):
+                    pass
+
+            # Try configured locator
+            configured_locator = LOCATORS.get(
+                "resume_headline_textarea"
+            )
+            if configured_locator:
+                try:
+                    elements = driver.find_elements(*configured_locator)
+                    for element in elements:
+                        if element.tag_name.lower() == "textarea":
+                            self._record_found(
+                                "textarea",
+                                "configured_locator",
+                                configured_locator,
+                            )
+                            logger.info(
+                                "Found textarea with configured locator."
+                            )
+                            return element
+                except (
+                    NoSuchElementException,
+                    StaleElementReferenceException,
+                ):
+                    pass
+
+            # Try CSS class if provided
             if preferred_class:
                 try:
-                    element = WebDriverWait(self.driver, 5).until(
-                        EC.presence_of_element_located((By.CLASS_NAME, preferred_class))
+                    locator = (
+                        By.CSS_SELECTOR,
+                        f"textarea.{preferred_class}",
                     )
-                    logger.info(f"✓ Found textarea by class: {preferred_class}")
-                    self.discoveries['elements_found']['textarea'] = {'method': 'class', 'value': preferred_class}
-                    return element
-                except TimeoutException:
-                    logger.debug(f"Class '{preferred_class}' not found")
-            
-            # Strategy 3: Analyze page structure and find textarea dynamically
-            logger.info("Analyzing page structure for textarea...")
-            soup = self.get_page_soup()
-            textareas = soup.find_all('textarea')
-            
-            logger.info(f"Found {len(textareas)} textarea(s) on page")
-            if textareas:
-                textarea = textareas[0]
-                ta_id = textarea.get('id')
-                ta_class = textarea.get('class')
-                ta_name = textarea.get('name')
-                
-                logger.info(f"Textarea attributes: id={ta_id}, class={ta_class}, name={ta_name}")
-                
-                # Try to find it in Selenium using discovered attributes
-                if ta_id:
-                    try:
-                        element = WebDriverWait(self.driver, 5).until(
-                            EC.presence_of_element_located((By.ID, ta_id))
+                    elements = driver.find_elements(*locator)
+                    for element in elements:
+                        self._record_found(
+                            "textarea",
+                            "preferred_class",
+                            preferred_class,
                         )
-                        logger.info(f"✓ Found textarea by discovered ID: {ta_id}")
-                        self.discoveries['elements_found']['textarea'] = {
-                            'method': 'discovered_id',
-                            'value': ta_id,
-                            'class': ta_class,
-                            'name': ta_name
-                        }
-                        return element
-                    except TimeoutException:
-                        pass
-                
-                if ta_class and len(ta_class) > 0:
-                    class_name = ta_class[0] if isinstance(ta_class, list) else ta_class
-                    try:
-                        element = WebDriverWait(self.driver, 5).until(
-                            EC.presence_of_element_located((By.CLASS_NAME, class_name))
+                        logger.info(
+                            "Found textarea with class: %s", preferred_class
                         )
-                        logger.info(f"✓ Found textarea by discovered class: {class_name}")
-                        self.discoveries['elements_found']['textarea'] = {
-                            'method': 'discovered_class',
-                            'value': class_name,
-                            'id': ta_id,
-                            'name': ta_name
-                        }
                         return element
-                    except TimeoutException:
-                        pass
-            
-            logger.warning("Could not find textarea using any strategy")
-            self.discoveries['elements_failed']['textarea'] = 'Not found after all strategies'
+                except (
+                    NoSuchElementException,
+                    StaleElementReferenceException,
+                ):
+                    pass
+
+            # Dynamic fallback: find any textarea on the page
+            try:
+                textareas = driver.find_elements(
+                    By.TAG_NAME, "textarea"
+                )
+                for element in textareas:
+                    try:
+                        # Check if it's enabled (not required to be displayed)
+                        if not element.is_enabled():
+                            continue
+
+                        attributes = {
+                            "id": element.get_attribute("id") or "",
+                            "name": element.get_attribute("name") or "",
+                            "class": element.get_attribute("class") or "",
+                            "placeholder": (
+                                element.get_attribute("placeholder") or ""
+                            ),
+                            "aria_label": (
+                                element.get_attribute("aria-label") or ""
+                            ),
+                        }
+
+                        searchable = " ".join(
+                            attributes.values()
+                        ).lower()
+
+                        # Match on headline keyword or if it's the only textarea
+                        if "headline" in searchable or "FIELD_GPT" in searchable or len(textareas) == 1:
+                            self._record_found(
+                                "textarea",
+                                "dynamic_enabled_candidate",
+                                attributes,
+                            )
+                            logger.info(
+                                "Found headline textarea: %s",
+                                attributes.get("id", "unknown"),
+                            )
+                            return element
+
+                    except (
+                        StaleElementReferenceException,
+                        WebDriverException,
+                    ):
+                        continue
+
+            except WebDriverException:
+                logger.debug(
+                    "Dynamic textarea discovery failed.",
+                    exc_info=True,
+                )
+
+            return False
+
+        try:
+            if timeout > 0:
+                result = WebDriverWait(
+                    self.driver,
+                    timeout,
+                    poll_frequency=0.5,
+                ).until(locate)
+            else:
+                result = locate()
+
+            if result:
+                return result
+
+        except TimeoutException:
+            pass
+
+        except WebDriverException as exc:
+            self._record_failed("textarea", exc)
+
+            logger.exception(
+                "Textarea discovery failed."
+            )
+
             return None
-            
-        except Exception as e:
-            logger.error(f"Error finding textarea: {e}")
-            self.discoveries['elements_failed']['textarea'] = str(e)
-            return None
-    
+
+        self._record_failed(
+            "textarea",
+            "No headline textarea found.",
+        )
+
+        logger.error(
+            "Could not find a Resume Headline textarea."
+        )
+
+        return None
+
+    # --------------------------------------------------------
+    # SAVE BUTTON VALIDATION
+    # --------------------------------------------------------
+
+    @staticmethod
+    def _is_save_button(element):
+        """
+        Validate a candidate Save button.
+
+        Requires:
+        - A button or submit input.
+        - Visible and enabled state.
+        - An explicit Save label, text, or recognized class.
+
+        A generic submit button is not accepted.
+        """
+        try:
+            tag = element.tag_name.lower()
+
+            if tag == "input":
+                input_type = (
+                    element.get_attribute("type") or ""
+                ).lower()
+
+                if input_type != "submit":
+                    return False
+
+            elif tag != "button":
+                return False
+
+            if not element.is_displayed():
+                return False
+
+            if not element.is_enabled():
+                return False
+
+            aria_label = (
+                element.get_attribute("aria-label") or ""
+            ).strip().lower()
+
+            text = (
+                element.text or ""
+            ).strip().lower()
+
+            value = (
+                element.get_attribute("value") or ""
+            ).strip().lower()
+
+            classes = (
+                element.get_attribute("class") or ""
+            ).lower().split()
+
+            explicit_save_label = (
+                aria_label == "save"
+                or text == "save"
+                or value == "save"
+            )
+
+            recognized_save_class = (
+                tag == "button"
+                and "btn-dark-ot" in classes
+            )
+
+            return (
+                explicit_save_label
+                or recognized_save_class
+            )
+
+        except (
+            StaleElementReferenceException,
+            WebDriverException,
+        ):
+            return False
+
+    # --------------------------------------------------------
+    # SAVE BUTTON DISCOVERY
+    # --------------------------------------------------------
+
     def find_save_button(self, timeout=10):
         """
-        Find save button with intelligent fallback strategies.
-        
+        Find a visible, enabled Save button.
+
+        Locator strategies are retried on each polling cycle.
+
         Returns:
-            WebElement or None
+            WebElement or None.
         """
-        logger.info("[AdaptiveElementFinder] Finding save button...")
-        
+        logger.info(
+            "[AdaptiveElementFinder] Searching for Save button."
+        )
+
         try:
-            # Strategy 1: Look for button with aria-label="Save"
-            try:
-                element = WebDriverWait(self.driver, 5).until(
-                    EC.element_to_be_clickable((By.XPATH, "//button[@aria-label='Save']"))
+            timeout = max(0, float(timeout))
+        except (TypeError, ValueError):
+            timeout = float(EXPLICIT_WAIT)
+
+        locators = [
+            (
+                "aria_label",
+                (
+                    By.XPATH,
+                    "//button[translate(normalize-space(@aria-label), "
+                    "'SAVE', 'save')='save']",
+                ),
+            ),
+            (
+                "save_text",
+                (
+                    By.XPATH,
+                    "//button[translate(normalize-space(.), "
+                    "'SAVE', 'save')='save']",
+                ),
+            ),
+            (
+                "save_submit",
+                (
+                    By.XPATH,
+                    "//input[@type='submit' "
+                    "and translate(normalize-space(@value), "
+                    "'SAVE', 'save')='save']",
+                ),
+            ),
+            (
+                "recognized_save_class",
+                (
+                    By.CSS_SELECTOR,
+                    "button.btn-dark-ot",
+                ),
+            ),
+        ]
+
+        configured_locator = LOCATORS.get("save_button")
+
+        if configured_locator:
+            locators.append(
+                (
+                    "configured_locator_validated",
+                    configured_locator,
                 )
-                logger.info("✓ Found save button by aria-label")
-                self.discoveries['elements_found']['save_button'] = {'method': 'aria_label_save'}
-                return element
-            except TimeoutException:
-                pass
-            
-            # Strategy 2: Look for button with class 'btn-dark-ot' and 'Save' text
-            try:
-                element = WebDriverWait(self.driver, 5).until(
-                    EC.element_to_be_clickable((By.XPATH, "//button[contains(@class, 'btn-dark-ot')]"))
-                )
-                logger.info("✓ Found save button by class btn-dark-ot")
-                self.discoveries['elements_found']['save_button'] = {'method': 'class_btn_dark_ot'}
-                return element
-            except TimeoutException:
-                pass
-            
-            # Strategy 3: Analyze page for button with 'Save' text
-            logger.info("Analyzing page for save button...")
-            soup = self.get_page_soup()
-            
-            # Find all buttons with text containing 'Save'
-            buttons = soup.find_all('button', string=lambda s: s and 'Save' in s if isinstance(s, str) else False)
-            logger.info(f"Found {len(buttons)} button(s) with 'Save' text")
-            
-            if buttons:
-                btn = buttons[0]
-                btn_class = btn.get('class')
-                btn_id = btn.get('id')
-                btn_type = btn.get('type')
-                
-                logger.info(f"Save button attributes: class={btn_class}, id={btn_id}, type={btn_type}")
-                
-                # Try to find it in Selenium
-                if btn_class:
-                    class_name = btn_class[0] if isinstance(btn_class, list) else btn_class
-                    try:
-                        element = WebDriverWait(self.driver, 5).until(
-                            EC.element_to_be_clickable((By.CLASS_NAME, class_name))
+            )
+
+        # Remove duplicate locator definitions.
+        unique_locators = []
+        seen_locators = set()
+
+        for method, locator in locators:
+            locator_key = tuple(locator)
+
+            if locator_key in seen_locators:
+                continue
+
+            seen_locators.add(locator_key)
+            unique_locators.append((method, locator))
+
+        def locate(driver):
+            for method, locator in unique_locators:
+                try:
+                    elements = driver.find_elements(
+                        *locator
+                    )
+
+                    for element in elements:
+                        if not self._is_save_button(element):
+                            continue
+
+                        self._record_found(
+                            "save_button",
+                            method,
+                            locator,
                         )
-                        logger.info(f"✓ Found save button by discovered class: {class_name}")
-                        self.discoveries['elements_found']['save_button'] = {
-                            'method': 'discovered_class',
-                            'value': class_name
-                        }
+
+                        logger.info(
+                            "Found validated Save button using %s.",
+                            method,
+                        )
+
                         return element
-                    except TimeoutException:
-                        pass
-            
-            logger.warning("Could not find save button using any strategy")
-            self.discoveries['elements_failed']['save_button'] = 'Not found after all strategies'
+
+                except (
+                    StaleElementReferenceException,
+                    WebDriverException,
+                ):
+                    logger.debug(
+                        "Save locator failed: %s",
+                        locator,
+                        exc_info=True,
+                    )
+
+            return False
+
+        try:
+            if timeout > 0:
+                result = WebDriverWait(
+                    self.driver,
+                    timeout,
+                    poll_frequency=0.5,
+                ).until(locate)
+            else:
+                result = locate()
+
+            if result:
+                return result
+
+        except TimeoutException:
+            pass
+
+        except WebDriverException as exc:
+            self._record_failed("save_button", exc)
+
+            logger.exception(
+                "Save button discovery failed."
+            )
+
             return None
-            
-        except Exception as e:
-            logger.error(f"Error finding save button: {e}")
-            self.discoveries['elements_failed']['save_button'] = str(e)
-            return None
-    
+
+        self._record_failed(
+            "save_button",
+            "No visible, enabled, validated Save button found.",
+        )
+
+        logger.error(
+            "Could not find a validated Save button."
+        )
+
+        return None
+
+    # --------------------------------------------------------
+    # PAGE STRUCTURE ANALYSIS
+    # --------------------------------------------------------
+
     def analyze_page_structure(self, output_file=None):
         """
-        Analyze entire page structure and suggest selectors for all key elements.
-        
+        Analyze forms, textareas, buttons, and modal elements.
+
         Args:
-            output_file: Optional path to save analysis results
+            output_file: Optional custom output path.
+
+        Returns:
+            dict containing page structure information.
         """
-        logger.info("[AdaptiveElementFinder] Analyzing page structure...")
-        
+        logger.info(
+            "[AdaptiveElementFinder] Analyzing page structure."
+        )
+
         soup = self.get_page_soup()
+
         analysis = {
-            'timestamp': datetime.now().isoformat(),
-            'forms': [],
-            'textareas': [],
-            'buttons': [],
-            'modals': [],
-            'suggested_updates': {}
+            "timestamp": datetime.now().astimezone().isoformat(),
+            "forms": [],
+            "textareas": [],
+            "buttons": [],
+            "modals": [],
+            "suggested_updates": {},
         }
-        
-        # Find all forms
-        for i, form in enumerate(soup.find_all('form')):
-            analysis['forms'].append({
-                'index': i,
-                'id': form.get('id'),
-                'name': form.get('name'),
-                'class': form.get('class')
+
+        for index, form in enumerate(
+            soup.find_all("form")
+        ):
+            analysis["forms"].append({
+                "index": index,
+                "id": form.get("id"),
+                "name": form.get("name"),
+                "class": form.get("class"),
             })
-        
-        # Find all textareas
-        for i, ta in enumerate(soup.find_all('textarea')):
-            ta_info = {
-                'index': i,
-                'id': ta.get('id'),
-                'name': ta.get('name'),
-                'class': ta.get('class'),
-                'placeholder': ta.get('placeholder', '')[:50] if ta.get('placeholder') else None
+
+        for index, textarea in enumerate(
+            soup.find_all("textarea")
+        ):
+            information = {
+                "index": index,
+                "id": textarea.get("id"),
+                "name": textarea.get("name"),
+                "class": textarea.get("class"),
+                "placeholder": textarea.get("placeholder"),
+                "aria_label": textarea.get("aria-label"),
             }
-            analysis['textareas'].append(ta_info)
-            
-            # Suggest selector
-            if ta.get('id'):
-                analysis['suggested_updates'][f'textarea_{i}'] = {
-                    'type': 'id',
-                    'value': ta.get('id')
+
+            analysis["textareas"].append(information)
+
+            if information["id"]:
+                analysis["suggested_updates"][
+                    f"textarea_{index}"
+                ] = {
+                    "type": "id",
+                    "value": information["id"],
                 }
-        
-        # Find all buttons
-        for i, btn in enumerate(soup.find_all('button')[:10]):  # Limit to first 10
-            btn_info = {
-                'index': i,
-                'id': btn.get('id'),
-                'class': btn.get('class'),
-                'type': btn.get('type'),
-                'aria_label': btn.get('aria-label'),
-                'text': btn.text[:30] if btn.text else None
-            }
-            analysis['buttons'].append(btn_info)
-        
-        # Find modals/dialogs
-        for i, modal in enumerate(soup.find_all('div', {'class': lambda x: x and 'modal' in str(x).lower() if x else False})):
-            analysis['modals'].append({
-                'index': i,
-                'id': modal.get('id'),
-                'class': modal.get('class')
+
+        for index, button in enumerate(
+            soup.find_all(["button", "input"])[:20]
+        ):
+            analysis["buttons"].append({
+                "index": index,
+                "tag": button.name,
+                "id": button.get("id"),
+                "class": button.get("class"),
+                "type": button.get("type"),
+                "aria_label": button.get("aria-label"),
+                "text": button.get_text(
+                    " ",
+                    strip=True,
+                )[:100],
+                "value": button.get("value"),
             })
-        
-        logger.info(json.dumps(analysis, indent=2))
-        
+
+        for index, modal in enumerate(
+            soup.find_all(
+                lambda tag: (
+                    tag.name in ("div", "section")
+                    and any(
+                        "modal" in str(class_name).lower()
+                        for class_name in (
+                            tag.get("class") or []
+                        )
+                    )
+                )
+            )
+        ):
+            analysis["modals"].append({
+                "index": index,
+                "id": modal.get("id"),
+                "class": modal.get("class"),
+            })
+
+        logger.info(
+            "Page structure analysis:\n%s",
+            json.dumps(analysis, indent=2),
+        )
+
         if output_file:
-            with open(output_file, 'w') as f:
-                json.dump(analysis, f, indent=2)
-            logger.info(f"✓ Analysis saved to {output_file}")
-        
+            self._write_json(
+                output_file,
+                analysis,
+            )
+
         return analysis
-    
-    def save_discoveries(self, output_file='/Users/santoshgorti/Automation/NKR/logs/element_discoveries.json'):
+
+    # --------------------------------------------------------
+    # DIAGNOSTIC PERSISTENCE
+    # --------------------------------------------------------
+
+    @staticmethod
+    def _write_json(output_file, data):
         """
-        Save all discovered elements and suggestions for manual review.
-        
-        Args:
-            output_file: Path to save discoveries
+        Write JSON atomically.
+
+        Creates the parent directory if necessary and uses a temporary
+        file in the destination directory before replacing the target.
         """
+        destination = Path(output_file).expanduser()
+
+        destination.parent.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+
+        temporary_path = None
+
         try:
-            with open(output_file, 'w') as f:
-                json.dump(self.discoveries, f, indent=2)
-            logger.info(f"✓ Element discoveries saved to {output_file}")
-        except Exception as e:
-            logger.error(f"Error saving discoveries: {e}")
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=str(destination.parent),
+                prefix=f".{destination.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as temporary_file:
+
+                temporary_path = Path(
+                    temporary_file.name
+                )
+
+                json.dump(
+                    data,
+                    temporary_file,
+                    indent=2,
+                    ensure_ascii=False,
+                )
+
+                temporary_file.flush()
+                os.fsync(
+                    temporary_file.fileno()
+                )
+
+            os.replace(
+                temporary_path,
+                destination,
+            )
+
+            return True
+
+        except (OSError, TypeError, ValueError):
+            logger.exception(
+                "Could not write diagnostic file: %s",
+                destination,
+            )
+
+            if (
+                temporary_path
+                and temporary_path.exists()
+            ):
+                try:
+                    temporary_path.unlink()
+                except OSError:
+                    logger.warning(
+                        "Could not remove temporary diagnostic file: %s",
+                        temporary_path,
+                    )
+
+            return False
+
+    def save_discoveries(self, output_file=None):
+        """
+        Persist discovered selectors and failed searches.
+
+        Default:
+            logs/element_discoveries.json
+
+        Returns:
+            bool: Whether persistence succeeded.
+        """
+        destination = (
+            Path(output_file).expanduser()
+            if output_file
+            else LOGS_DIR / "element_discoveries.json"
+        )
+
+        self.discoveries["last_saved"] = (
+            datetime.now().astimezone().isoformat()
+        )
+
+        success = self._write_json(
+            destination,
+            self.discoveries,
+        )
+
+        if success:
+            logger.info(
+                "Element discoveries saved to %s",
+                destination,
+            )
+
+        return success
