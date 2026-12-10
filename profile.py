@@ -20,6 +20,7 @@ from bs4 import BeautifulSoup
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.common.keys import Keys
 
 from selenium.common.exceptions import (
     TimeoutException,
@@ -66,6 +67,141 @@ class NaukriProfileManager:
             return ""
 
         return " ".join(str(value).split())
+
+    def _dismiss_modals(self):
+        """
+        Dismiss common survey/feedback modals that might block interaction.
+        
+        Naukri sometimes shows:
+        - Power Profile feedback survey
+        - Other promotional modals
+        """
+        import time
+        
+        try:
+            logger.info("Starting modal dismissal routine...")
+            
+            # Strategy 1: Wait for modal to appear, then try to close it
+            try:
+                modal = WebDriverWait(self.driver, 3, poll_frequency=0.2).until(
+                    EC.presence_of_element_located((By.CSS_SELECTOR, "div[role='dialog']"))
+                )
+                logger.info("Modal detected, attempting to close...")
+                time.sleep(0.5)
+                
+                # Find and click the close button specifically
+                try:
+                    close_btn = modal.find_element(By.CSS_SELECTOR, "button[aria-label='Close']")
+                    logger.info(f"Close button found: {close_btn}")
+                    self.driver.execute_script("arguments[0].click();", close_btn)
+                    logger.info("Executed click via JavaScript on close button")
+                    time.sleep(1)
+                except NoSuchElementException:
+                    logger.debug("Close button not found by aria-label, trying alternatives...")
+                    # Try clicking by getting all buttons and clicking the most likely one
+                    buttons = modal.find_elements(By.TAG_NAME, "button")
+                    if buttons:
+                        logger.info(f"Found {len(buttons)} button(s) in modal")
+                        for i, btn in enumerate(buttons):
+                            try:
+                                logger.info(f"Button {i}: aria-label={btn.get_attribute('aria-label')}, text={btn.text}")
+                                if btn.is_displayed():
+                                    self.driver.execute_script("arguments[0].click();", btn)
+                                    logger.info(f"Clicked button {i}")
+                                    time.sleep(0.5)
+                                    break
+                            except Exception as e:
+                                logger.debug(f"Could not click button {i}: {e}")
+            except Exception as e:
+                logger.debug(f"Modal wait/click failed: {e}")
+            
+            # Strategy 2: Use JavaScript to find and click any close mechanism
+            try:
+                result = self.driver.execute_script("""
+                    // Log what we find
+                    let dialog = document.querySelector("div[role='dialog']");
+                    if (!dialog) {
+                        console.log('No dialog found');
+                        return false;
+                    }
+                    
+                    console.log('Dialog HTML:', dialog.innerHTML.substring(0, 200));
+                    
+                    // Try to find close button
+                    let closeBtn = dialog.querySelector("button[aria-label='Close']");
+                    if (closeBtn) {
+                        console.log('Found Close button');
+                        closeBtn.click();
+                        return true;
+                    }
+                    
+                    // Try SVG close icon
+                    let svg = dialog.querySelector("svg");
+                    if (svg && svg.parentElement && svg.parentElement.tagName === 'BUTTON') {
+                        console.log('Found SVG close button');
+                        svg.parentElement.click();
+                        return true;
+                    }
+                    
+                    // Try the first button (usually close in modals)
+                    let firstBtn = dialog.querySelector("button");
+                    if (firstBtn) {
+                        console.log('Clicking first button');
+                        firstBtn.click();
+                        return true;
+                    }
+                    
+                    return false;
+                """)
+                logger.info(f"JS modal close result: {result}")
+                time.sleep(1)
+            except Exception as e:
+                logger.debug(f"JS close attempt failed: {e}")
+            
+            # Strategy 3: Wait for modal to disappear, and force-hide any remnants
+            try:
+                WebDriverWait(self.driver, 5, poll_frequency=0.5).until(
+                    EC.invisibility_of_element_located((By.CSS_SELECTOR, "div[role='dialog']"))
+                )
+                logger.info("Modal successfully disappeared")
+            except Exception as e:
+                logger.warning(f"Modal did not disappear: {e}")
+            
+            # Force remove any overlays/backdrops even if modal is gone
+            try:
+                self.driver.execute_script("""
+                    // Remove modal dialog and any overlays
+                    let dialog = document.querySelector("div[role='dialog']");
+                    if (dialog) {
+                        dialog.remove();
+                        console.log('Removed modal dialog element');
+                    }
+                    
+                    // Remove rating/backdrop divs
+                    let ratings = document.querySelectorAll("div.rating");
+                    for (let rating of ratings) {
+                        rating.remove();
+                        console.log('Removed rating div');
+                    }
+                    
+                    // Remove any overlay/backdrop
+                    let overlays = document.querySelectorAll("[class*='backdrop'], [class*='overlay'], [class*='modal']");
+                    for (let overlay of overlays) {
+                        if (overlay.style) {
+                            overlay.style.display = 'none';
+                            console.log('Hid overlay:', overlay.className);
+                        }
+                    }
+                """)
+                logger.info("Force-removed modal remnants via DOM manipulation")
+                time.sleep(1)
+            except Exception as e:
+                logger.debug(f"Could not remove modal remnants: {e}")
+            
+            logger.info("Modal dismissal routine completed")
+                
+        except Exception as e:
+            logger.warning(f"Modal dismissal error: {e}, continuing anyway")
 
     def _capture_diagnostics(self, prefix):
         """Save page structure and screenshot for troubleshooting."""
@@ -192,6 +328,9 @@ class NaukriProfileManager:
             logger.info(
                 "Naukri profile page loaded successfully."
             )
+
+            # Dismiss any survey or feedback modals that might block interaction
+            self._dismiss_modals()
 
             return True
 
